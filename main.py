@@ -83,7 +83,7 @@ class Coin:
 
 
 class Position:
-    __slots__ = ("mint", "t_entry", "peak", "invested", "last_add_t", "adds", "target", "partial_done")
+    __slots__ = ("mint", "t_entry", "peak", "invested", "last_add_t", "adds", "target", "partial_done", "partial_t", "partial_tokens")
 
     def __init__(self, mint, t, price, invested):
         self.mint = mint
@@ -94,6 +94,8 @@ class Position:
         self.adds = 1
         self.target = P["target_invest"]
         self.partial_done = False
+        self.partial_t = 0
+        self.partial_tokens = 0
 
 
 class Trader:
@@ -116,6 +118,8 @@ class Trader:
         t = int(e.get("timestamp") or self.now)
         self.now = max(self.now, t)
         if kind == "CreateEvent":
+            if mint in self.coins:
+                return
             vq = int(e["virtual_quote_reserves"])
             vt = int(e["virtual_token_reserves"])
             price = vq / vt if vt else 0.0
@@ -131,6 +135,8 @@ class Trader:
             self.coins[mint] = coin
         if kind == "CompleteEvent":
             coin.complete = True
+            return
+        if kind != "TradeEvent":
             return
         # TradeEvent
         vq = int(e["virtual_quote_reserves"])
@@ -208,26 +214,58 @@ class Trader:
             self._on_event(e)
         if self.first_t is None and self.now:
             self.first_t = self.now
-        # Drop positions the account no longer holds (filled exits, closes).
+        # Reconcile intent with the account: filled exits and harness closes
+        # (complete/flatten/writeoff) end a trip; a buy that never filled is a
+        # phantom and must not block re-entry or inflate the pace count; a
+        # residual holding with no intent (a late scale-in fill) is adopted.
         for mint in list(self.positions):
-            if mint not in state.positions and mint in self.selling:
-                if self.positions[mint].invested >= 0.01:
+            if mint in state.positions:
+                continue
+            pos = self.positions[mint]
+            pending_buy = any(p.order["side"] == "buy" and p.order["mint"] == mint
+                              for p in state.pending.values())
+            if pending_buy:
+                continue
+            coin = self.coins.get(mint)
+            if mint in self.selling or (coin is not None and coin.complete):
+                if pos.invested >= 0.01:
                     self.closed_trips += 1
                 del self.positions[mint]
-                del self.selling[mint]
+                self.selling.pop(mint, None)
+            elif self.now - max(pos.t_entry, pos.last_add_t) > 60:
+                del self.positions[mint]      # rejected buy: no trip, no block
+        for mint, held in state.positions.items():
+            if mint not in self.positions and held.token_amount > 0:
+                coin = self.coins.get(mint)
+                price = coin.price if coin is not None else 0.0
+                adopted = Position(mint, self.now, price, held.cost_lamports / SOL)
+                adopted.target = adopted.invested
+                self.positions[mint] = adopted
         # Guardrail pace: the bar is 20 round trips; if strict filters are
-        # pacing below ~26 per 6h, loosen them (at smaller size) until caught up.
+        # pacing below the target per 6h, loosen them (at smaller size).
         if self.first_t is not None:
             elapsed = self.now - self.first_t
-            done = self.closed_trips + len(self.positions)
+            real_open = sum(1 for m in self.positions if m in state.positions)
+            done = self.closed_trips + real_open
             self.loose = elapsed > 1800 and done < P["pace_target_trips"] * elapsed / 21600.0
-        # An exit that neither filled nor is pending after 30s failed: retry it.
+        # An exit that neither filled nor is pending after 10s failed: retry it.
         for mint, sent_t in list(self.selling.items()):
             pending_sell = any(p.order["side"] == "sell" and p.order["mint"] == mint
                                for p in state.pending.values())
-            if not pending_sell and self.now - sent_t > 30:
+            if not pending_sell and self.now - sent_t > 10:
                 del self.selling[mint]
+        # A partial take-profit that did not shrink the holding failed: re-arm.
+        for mint, pos in self.positions.items():
+            if pos.partial_done and pos.partial_t and self.now - pos.partial_t > 15:
+                held = state.positions.get(mint)
+                pending_sell = any(p.order["side"] == "sell" and p.order["mint"] == mint
+                                   for p in state.pending.values())
+                if not pending_sell and held is not None \
+                        and held.token_amount >= pos.partial_tokens:
+                    pos.partial_done = False
+                pos.partial_t = 0
         orders = []
+        held_at_start = set(state.positions)
         cap_orders = state.hello["caps"]["max_orders_per_batch"]
         max_open = state.hello["caps"]["max_open_positions"]
         free_cash = state.free_cash_lamports() / SOL
@@ -247,19 +285,20 @@ class Trader:
             coin = self.coins.get(mint)
             if coin is None or mint in self.selling or coin.complete:
                 continue
-            held0 = state.positions.get(mint)
-            if (not pos.partial_done and held0 is not None and held0.token_amount > 1
-                    and held0.cost_lamports > 0):
-                avg0 = held0.cost_lamports / held0.token_amount
-                if avg0 > 0 and coin.price / avg0 - 1.0 >= P["partial_tp_gain"]:
-                    orders.append({"side": "sell", "mint": mint,
-                                   "token_amount": held0.token_amount // 2,
-                                   "max_slippage_bps": P["sell_slippage_bps"]})
-                    pos.partial_done = True
-                    if len(orders) >= cap_orders:
-                        return orders
-                    continue
             if self._exit_reason(state, coin, pos) is None:
+                held0 = state.positions.get(mint)
+                if (not pos.partial_done and held0 is not None and held0.token_amount > 1
+                        and held0.cost_lamports > 0):
+                    avg0 = held0.cost_lamports / held0.token_amount
+                    if avg0 > 0 and coin.price / avg0 - 1.0 >= P["partial_tp_gain"]:
+                        orders.append({"side": "sell", "mint": mint,
+                                       "token_amount": held0.token_amount // 2,
+                                       "max_slippage_bps": P["sell_slippage_bps"]})
+                        pos.partial_done = True
+                        pos.partial_t = self.now
+                        pos.partial_tokens = held0.token_amount
+                        if len(orders) >= cap_orders:
+                            return orders
                 continue
             held = state.positions.get(mint)
             if held is None or held.token_amount <= 0:
@@ -312,15 +351,18 @@ class Trader:
             if head is not None and self.now - head.t_create <= P["entry_age_max"]:
                 break
             self.recent.popleft()
-        if not self.braked:
+        # The drawdown brake stops strict entries; small loose pace entries
+        # still run, or the 20-round-trip guardrail could be missed entirely.
+        if not self.braked or self.loose:
             for mint in list(self.recent):
                 coin = self.coins[mint]
                 if len(orders) >= cap_orders:
                     break
                 if mint in self.positions or mint in state.positions:
                     continue
-                if state.committed_position_count() + len(
-                        [o for o in orders if o["side"] == "buy"]) >= max_open:
+                new_buys = len({o["mint"] for o in orders if o["side"] == "buy"
+                                and o["mint"] not in held_at_start})
+                if state.committed_position_count() + new_buys >= max_open:
                     break
                 if not self._entry_ok(coin):
                     continue
